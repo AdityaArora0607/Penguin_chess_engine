@@ -9,4 +9,7 @@ build/
 *.o
 *.out
 *.exe
+*.dSYM/
 
+# Executable produced by VS Code's active-file build task
+/src/main
