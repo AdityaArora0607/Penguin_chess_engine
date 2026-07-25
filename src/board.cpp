@@ -1,5 +1,7 @@
 #include "board.h"
 
+#include <bit>
+#include <cmath>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -77,6 +79,7 @@ std::string Board::moveToChessNotation(const Move& move) const {
 
     Board simulatedBoard = *this;
     simulatedBoard.sideToMove = piece.color;
+    simulatedBoard.positionHash = simulatedBoard.calculatePositionKey();
     simulatedBoard.makeMove(move);
 
     const Color opponent = piece.color == Color::White ? Color::Black : Color::White;
@@ -162,6 +165,108 @@ std::uint64_t mixedKey(std::uint64_t value) {
     return value ^ (value >> 31);
 }
 
+std::uint64_t piecePositionKey(Piece piece, Square square) {
+    if (piece.type == PieceType::None) return 0;
+
+    const std::uint64_t squareIndex = square.row * 8 + square.column;
+    const std::uint64_t pieceIndex =
+        static_cast<std::uint64_t>(piece.type) - 1 +
+        (piece.color == Color::Black ? 6 : 0);
+    return mixedKey(1 + pieceIndex * 64 + squareIndex);
+}
+
+int pieceArrayIndex(Piece piece) {
+    return static_cast<int>(piece.type) - 1 +
+           (piece.color == Color::Black ? 6 : 0);
+}
+
+std::uint64_t squareBit(Square square) {
+    return 1ULL << (square.row * 8 + square.column);
+}
+
+bool belongsInPawnStructureKey(PieceType type) {
+    return type == PieceType::Pawn ||
+           type == PieceType::Rook ||
+           type == PieceType::King;
+}
+
+std::uint64_t pawnStructurePieceKey(Piece piece, Square square) {
+    if (!belongsInPawnStructureKey(piece.type)) return 0;
+    return mixedKey(2'000 + pieceArrayIndex(piece) * 64 +
+                    square.row * 8 + square.column);
+}
+
+int evaluationSign(Color color) {
+    return color == Color::White ? 1 : -1;
+}
+
+int relativeRankForEvaluation(Color color, int row) {
+    return color == Color::White ? 7 - row : row;
+}
+
+int centerDistanceForEvaluation(Square square) {
+    return std::abs(2 * square.row - 7) +
+           std::abs(2 * square.column - 7);
+}
+
+struct IncrementalContribution {
+    int middle = 0;
+    int end = 0;
+    int phase = 0;
+};
+
+IncrementalContribution incrementalContribution(Piece piece, Square square) {
+    if (piece.type == PieceType::None) return {};
+
+    int middle = 0;
+    int end = 0;
+    int phase = 0;
+    switch (piece.type) {
+    case PieceType::Pawn: middle = 100; end = 120; break;
+    case PieceType::Knight: middle = 325; end = 305; phase = 1; break;
+    case PieceType::Bishop: middle = 335; end = 345; phase = 1; break;
+    case PieceType::Rook: middle = 500; end = 525; phase = 2; break;
+    case PieceType::Queen: middle = 975; end = 950; phase = 4; break;
+    case PieceType::King:
+    case PieceType::None:
+        break;
+    }
+
+    const int rank = relativeRankForEvaluation(piece.color, square.row);
+    const int centrality = 14 - centerDistanceForEvaluation(square);
+    switch (piece.type) {
+    case PieceType::Pawn:
+        middle += rank * 5 + centrality;
+        end += rank * rank * 2 + centrality / 2;
+        break;
+    case PieceType::Knight:
+        middle += centrality * 4 - (rank == 0 ? 20 : 0);
+        end += centrality * 3;
+        break;
+    case PieceType::Bishop:
+        middle += centrality * 2 + rank * 2;
+        end += centrality * 2;
+        break;
+    case PieceType::Rook:
+        middle += (rank == 6 ? 20 : 0) + rank;
+        end += (rank == 6 ? 30 : 0) + rank * 2;
+        break;
+    case PieceType::Queen:
+        middle += centrality - (rank > 2 ? 5 : 0);
+        end += centrality * 2;
+        break;
+    case PieceType::King:
+        middle += -centrality * 3;
+        end += centrality * 5;
+        break;
+    case PieceType::None:
+        break;
+    }
+
+    const int sign = evaluationSign(piece.color);
+    return {sign * middle, sign * end, phase};
+}
+
 } // namespace
 
 Board::Board() {
@@ -169,6 +274,7 @@ Board::Board() {
 }
 
 void Board::setInitialPosition() {
+    positionHash = 0;
     for (auto& row : board_state) {
         for (auto& piece : row) {
             piece = {};
@@ -210,6 +316,7 @@ void Board::setInitialPosition() {
     enPassantTarget.reset();
     halfmoveClock = 0;
     fullmoveNumber = 1;
+    rebuildDerivedState();
     positionHistory = {positionKey()};
 }
 
@@ -365,6 +472,7 @@ void Board::loadFEN(const std::string& fen) {
 
     parsedBoard.halfmoveClock = parseCounter(halfmoveField, 0, "half-move clock");
     parsedBoard.fullmoveNumber = parseCounter(fullmoveField, 1, "full-move number");
+    parsedBoard.rebuildDerivedState();
     parsedBoard.positionHistory = {parsedBoard.positionKey()};
 
     *this = parsedBoard;
@@ -395,7 +503,9 @@ const Piece& Board::getPiece(Square square) const {
 }
 
 void Board::setPiece(Square square, Piece piece) {
+    positionHash ^= positionStateKey();
     setPieceUnchecked(square, piece);
+    positionHash ^= positionStateKey();
     positionHistory = {positionKey()};
 }
 
@@ -404,7 +514,63 @@ void Board::setPieceUnchecked(Square square, Piece piece) {
         throw std::out_of_range("Square is outside the board");
     }
 
-    board_state[square.row][square.column] = piece;
+    Piece& destination = board_state[square.row][square.column];
+    const std::uint64_t bit = squareBit(square);
+    if (destination.type != PieceType::None) {
+        const int oldIndex = pieceArrayIndex(destination);
+        pieceBitboards[oldIndex] &= ~bit;
+        colorOccupancy[destination.color == Color::White ? 0 : 1] &= ~bit;
+        pawnStructureHash ^= pawnStructurePieceKey(destination, square);
+        const IncrementalContribution contribution =
+            incrementalContribution(destination, square);
+        incrementalMiddleScore -= contribution.middle;
+        incrementalEndScore -= contribution.end;
+        incrementalPhase -= contribution.phase;
+    }
+    positionHash ^= piecePositionKey(destination, square);
+    destination = piece;
+    positionHash ^= piecePositionKey(destination, square);
+    if (destination.type != PieceType::None) {
+        const int newIndex = pieceArrayIndex(destination);
+        pieceBitboards[newIndex] |= bit;
+        colorOccupancy[destination.color == Color::White ? 0 : 1] |= bit;
+        pawnStructureHash ^= pawnStructurePieceKey(destination, square);
+        const IncrementalContribution contribution =
+            incrementalContribution(destination, square);
+        incrementalMiddleScore += contribution.middle;
+        incrementalEndScore += contribution.end;
+        incrementalPhase += contribution.phase;
+    }
+    allOccupancy = colorOccupancy[0] | colorOccupancy[1];
+}
+
+void Board::rebuildDerivedState() {
+    pieceBitboards = {};
+    colorOccupancy = {};
+    allOccupancy = 0;
+    pawnStructureHash = 0;
+    incrementalMiddleScore = 0;
+    incrementalEndScore = 0;
+    incrementalPhase = 0;
+
+    for (int row = 0; row < 8; ++row) {
+        for (int column = 0; column < 8; ++column) {
+            const Square square{row, column};
+            const Piece piece = board_state[row][column];
+            if (piece.type == PieceType::None) continue;
+            const std::uint64_t bit = squareBit(square);
+            pieceBitboards[pieceArrayIndex(piece)] |= bit;
+            colorOccupancy[piece.color == Color::White ? 0 : 1] |= bit;
+            pawnStructureHash ^= pawnStructurePieceKey(piece, square);
+            const IncrementalContribution contribution =
+                incrementalContribution(piece, square);
+            incrementalMiddleScore += contribution.middle;
+            incrementalEndScore += contribution.end;
+            incrementalPhase += contribution.phase;
+        }
+    }
+    allOccupancy = colorOccupancy[0] | colorOccupancy[1];
+    positionHash = calculatePositionKey();
 }
 
 bool Board::isPathClear(Square from, Square to) const {
@@ -425,84 +591,81 @@ bool Board::isPathClear(Square from, Square to) const {
 }
 
 bool Board::isSquareAttacked(Square square, Color attackingColor) const {
-    for (int row = 0; row < 8; ++row) {
-        for (int column = 0; column < 8; ++column) {
-            const Square from{row, column};
-            const Piece& piece = getPiece(from);
+    const int colorOffset = attackingColor == Color::White ? 0 : 6;
+    const auto pieces = [&](PieceType type) {
+        return pieceBitboards[colorOffset + static_cast<int>(type) - 1];
+    };
 
-            if (piece.type == PieceType::None || piece.color != attackingColor) {
-                continue;
-            }
-
-            const int rowDifference = square.row - from.row;
-            const int columnDifference = square.column - from.column;
-            const int absoluteRowDifference = rowDifference < 0 ? -rowDifference : rowDifference;
-            const int absoluteColumnDifference = columnDifference < 0 ? -columnDifference : columnDifference;
-
-            switch (piece.type) {
-            case PieceType::Pawn: {
-                const int direction = piece.color == Color::White ? -1 : 1;
-                if (rowDifference == direction && absoluteColumnDifference == 1) {
-                    return true;
-                }
-                break;
-            }
-            case PieceType::Knight:
-                if ((absoluteRowDifference == 2 && absoluteColumnDifference == 1) ||
-                    (absoluteRowDifference == 1 && absoluteColumnDifference == 2)) {
-                    return true;
-                }
-                break;
-            case PieceType::Bishop:
-                if (absoluteRowDifference == absoluteColumnDifference &&
-                    isPathClear(from, square)) {
-                    return true;
-                }
-                break;
-            case PieceType::Rook:
-                if ((rowDifference == 0 || columnDifference == 0) &&
-                    (rowDifference != 0 || columnDifference != 0) &&
-                    isPathClear(from, square)) {
-                    return true;
-                }
-                break;
-            case PieceType::Queen:
-                if (((absoluteRowDifference == absoluteColumnDifference) ||
-                     rowDifference == 0 || columnDifference == 0) &&
-                    (rowDifference != 0 || columnDifference != 0) &&
-                    isPathClear(from, square)) {
-                    return true;
-                }
-                break;
-            case PieceType::King:
-                if (absoluteRowDifference <= 1 && absoluteColumnDifference <= 1 &&
-                    (absoluteRowDifference != 0 || absoluteColumnDifference != 0)) {
-                    return true;
-                }
-                break;
-            case PieceType::None:
-                break;
-            }
+    const int pawnSourceRow =
+        square.row + (attackingColor == Color::White ? 1 : -1);
+    for (const int fileOffset : {-1, 1}) {
+        const Square source{pawnSourceRow, square.column + fileOffset};
+        if (source.isValid() &&
+            (pieces(PieceType::Pawn) & squareBit(source)) != 0) {
+            return true;
         }
     }
 
+    static constexpr std::array<Square, 8> knightOffsets{{
+        {-2, -1}, {-2, 1}, {-1, -2}, {-1, 2},
+        {1, -2}, {1, 2}, {2, -1}, {2, 1}
+    }};
+    for (const Square offset : knightOffsets) {
+        const Square source{square.row + offset.row,
+                            square.column + offset.column};
+        if (source.isValid() &&
+            (pieces(PieceType::Knight) & squareBit(source)) != 0) {
+            return true;
+        }
+    }
+
+    static constexpr std::array<Square, 8> kingOffsets{{
+        {-1, -1}, {-1, 0}, {-1, 1}, {0, -1},
+        {0, 1}, {1, -1}, {1, 0}, {1, 1}
+    }};
+    for (const Square offset : kingOffsets) {
+        const Square source{square.row + offset.row,
+                            square.column + offset.column};
+        if (source.isValid() &&
+            (pieces(PieceType::King) & squareBit(source)) != 0) {
+            return true;
+        }
+    }
+
+    static constexpr std::array<Square, 8> rayDirections{{
+        {-1, -1}, {-1, 1}, {1, -1}, {1, 1},
+        {-1, 0}, {1, 0}, {0, -1}, {0, 1}
+    }};
+    for (std::size_t directionIndex = 0;
+         directionIndex < rayDirections.size(); ++directionIndex) {
+        const Square direction = rayDirections[directionIndex];
+        Square source{square.row + direction.row,
+                      square.column + direction.column};
+        while (source.isValid()) {
+            const std::uint64_t bit = squareBit(source);
+            if ((allOccupancy & bit) != 0) {
+                const bool diagonal = directionIndex < 4;
+                const std::uint64_t sliders =
+                    pieces(PieceType::Queen) |
+                    pieces(diagonal ? PieceType::Bishop : PieceType::Rook);
+                if ((sliders & bit) != 0) return true;
+                break;
+            }
+            source = {source.row + direction.row,
+                      source.column + direction.column};
+        }
+    }
     return false;
 }
 
 bool Board::isInCheck(Color color) const {
-    for (int row = 0; row < 8; ++row) {
-        for (int column = 0; column < 8; ++column) {
-            const Square square{row, column};
-            const Piece& piece = getPiece(square);
-
-            if (piece.type == PieceType::King && piece.color == color) {
-                const Color opponent = color == Color::White ? Color::Black : Color::White;
-                return isSquareAttacked(square, opponent);
-            }
-        }
-    }
-
-    throw std::logic_error("Board does not contain a king");
+    const int index = (color == Color::White ? 0 : 6) +
+                      static_cast<int>(PieceType::King) - 1;
+    const std::uint64_t king = pieceBitboards[index];
+    if (king == 0) throw std::logic_error("Board does not contain a king");
+    const int bitIndex = std::countr_zero(king);
+    return isSquareAttacked({bitIndex / 8, bitIndex % 8},
+                            color == Color::White ? Color::Black : Color::White);
 }
 
 bool Board::canCastleKingSide(Color color) const {
@@ -643,7 +806,10 @@ UndoState Board::makeMove(const Move& move) {
         halfmoveClock,
         fullmoveNumber,
         positionHistory.size(),
+        positionHash,
     };
+
+    positionHash ^= positionStateKey();
 
     std::optional<Square> nextEnPassantTarget;
     const int pawnRowDifference = move.to.row - move.from.row;
@@ -696,6 +862,7 @@ UndoState Board::makeMove(const Move& move) {
     }
 
     sideToMove = sideToMove == Color::White ? Color::Black : Color::White;
+    positionHash ^= positionStateKey();
     positionHistory.push_back(positionKey());
 
     return undoState;
@@ -730,6 +897,33 @@ void Board::undoMove(const UndoState& undoState) {
     halfmoveClock = undoState.previousHalfmoveClock;
     fullmoveNumber = undoState.previousFullmoveNumber;
     positionHistory.resize(undoState.previousPositionHistorySize);
+    positionHash = undoState.previousPositionKey;
+}
+
+NullUndoState Board::makeNullMove() {
+    const NullUndoState undoState{
+        sideToMove,
+        enPassantTarget,
+        halfmoveClock,
+        fullmoveNumber,
+        positionHash,
+    };
+
+    positionHash ^= positionStateKey();
+    enPassantTarget.reset();
+    ++halfmoveClock;
+    if (sideToMove == Color::Black) ++fullmoveNumber;
+    sideToMove = sideToMove == Color::White ? Color::Black : Color::White;
+    positionHash ^= positionStateKey();
+    return undoState;
+}
+
+void Board::undoNullMove(const NullUndoState& undoState) {
+    sideToMove = undoState.previousSideToMove;
+    enPassantTarget = undoState.previousEnPassantTarget;
+    halfmoveClock = undoState.previousHalfmoveClock;
+    fullmoveNumber = undoState.previousFullmoveNumber;
+    positionHash = undoState.previousPositionKey;
 }
 
 Color Board::getSideToMove() const {
@@ -759,6 +953,26 @@ bool Board::hasQueenSideCastlingRight(Color color) const {
 }
 
 std::uint64_t Board::positionKey() const {
+    return positionHash;
+}
+
+std::uint64_t Board::pawnStructureKey() const {
+    return pawnStructureHash;
+}
+
+int Board::incrementalMiddleEvaluation() const {
+    return incrementalMiddleScore;
+}
+
+int Board::incrementalEndEvaluation() const {
+    return incrementalEndScore;
+}
+
+int Board::gamePhase() const {
+    return incrementalPhase;
+}
+
+std::uint64_t Board::calculatePositionKey() const {
     std::uint64_t key = 0;
 
     for (int row = 0; row < 8; ++row) {
@@ -768,13 +982,16 @@ std::uint64_t Board::positionKey() const {
                 continue;
             }
 
-            const std::uint64_t squareIndex = row * 8 + column;
-            const std::uint64_t pieceIndex =
-                static_cast<std::uint64_t>(piece.type) - 1 +
-                (piece.color == Color::Black ? 6 : 0);
-            key ^= mixedKey(1 + pieceIndex * 64 + squareIndex);
+            key ^= piecePositionKey(piece, {row, column});
         }
     }
+
+    key ^= positionStateKey();
+    return key;
+}
+
+std::uint64_t Board::positionStateKey() const {
+    std::uint64_t key = 0;
 
     if (sideToMove == Color::Black) key ^= mixedKey(1'000);
     if (whiteCanCastleKingSide) key ^= mixedKey(1'001);
@@ -890,10 +1107,16 @@ bool Move::operator==(const Move& other) const {
            promotion == other.promotion;
 }
 
+void MoveList::push_back(const Move& move) {
+    if (size_ >= capacity) {
+        throw std::overflow_error("Move list capacity exceeded");
+    }
+    moves_[size_++] = move;
+}
 
-std::vector<Move> Board::generateKnightMoves(Square from) const {
+MoveList Board::generateKnightMoves(Square from) const {
     const Piece& knight = getPiece(from); 
-    std::vector<Move> moves; 
+    MoveList moves;
 
     if (knight.type != PieceType::Knight){
         return moves; 
@@ -924,9 +1147,9 @@ return moves;
 }
 
 
-std::vector<Move> Board::generateKingMoves(Square from) const{
+MoveList Board::generateKingMoves(Square from) const{
     const Piece& king = getPiece(from); 
-    std::vector<Move> moves; 
+    MoveList moves;
     if(king.type != PieceType::King){
         return moves; 
     }
@@ -963,8 +1186,8 @@ std::vector<Move> Board::generateKingMoves(Square from) const{
 return moves; 
 }
 
-std::vector<Move> Board::generateBishopMoves(Square from) const {
-    std::vector<Move> moves; 
+MoveList Board::generateBishopMoves(Square from) const {
+    MoveList moves;
     const Piece& bishop = getPiece(from); 
     if(bishop.type != PieceType::Bishop){
         return moves; 
@@ -996,8 +1219,8 @@ std::vector<Move> Board::generateBishopMoves(Square from) const {
     return moves; 
 }
 
-std::vector<Move> Board::generateQueenMoves(Square from) const {
-    std::vector<Move> moves; 
+MoveList Board::generateQueenMoves(Square from) const {
+    MoveList moves;
     const Piece& queen = getPiece(from); 
     if(queen.type != PieceType::Queen){
         return moves; 
@@ -1032,8 +1255,8 @@ std::vector<Move> Board::generateQueenMoves(Square from) const {
 }
 
 
-std::vector<Move> Board::generateRookMoves(Square from) const {
-    std::vector<Move> moves; 
+MoveList Board::generateRookMoves(Square from) const {
+    MoveList moves;
     const Piece& rook = getPiece(from); 
     if(rook.type != PieceType::Rook){
         return moves; 
@@ -1065,8 +1288,8 @@ std::vector<Move> Board::generateRookMoves(Square from) const {
     return moves; 
 }
 
-std::vector<Move> Board::generatePawnMoves(Square from) const {
-    std::vector<Move> moves;
+MoveList Board::generatePawnMoves(Square from) const {
+    MoveList moves;
     const Piece& pawn = getPiece(from);
 
     if (pawn.type != PieceType::Pawn) {
@@ -1139,29 +1362,29 @@ std::vector<Move> Board::generatePawnMoves(Square from) const {
     return moves;
 }
 
-std::vector<Move> Board::generateWhiteMoves() const {
+MoveList Board::generateWhiteMoves() const {
     return generateMoves(Color::White);
 }
 
-std::vector<Move> Board::generateBlackMoves() const {
+MoveList Board::generateBlackMoves() const {
     return generateMoves(Color::Black);
 }
 
-std::vector<Move> Board::generateMoves(Color color) const {
-    std::vector<Move> moves;
-
-    for (int row = 0; row < 8; ++row) {
-        for (int column = 0; column < 8; ++column) {
-            const Square from{row, column};
+MoveList Board::generateMoves(Color color, bool tacticalOnly) const {
+    MoveList moves;
+    const int colorOffset = color == Color::White ? 0 : 6;
+    for (int typeValue = static_cast<int>(PieceType::Pawn);
+         typeValue <= static_cast<int>(PieceType::King); ++typeValue) {
+        const PieceType type = static_cast<PieceType>(typeValue);
+        std::uint64_t pieces = pieceBitboards[colorOffset + typeValue - 1];
+        while (pieces != 0) {
+            const int bitIndex = std::countr_zero(pieces);
+            pieces &= pieces - 1;
+            const Square from{bitIndex / 8, bitIndex % 8};
             const Piece& piece = getPiece(from);
+            MoveList pieceMoves;
 
-            if (piece.type == PieceType::None || piece.color != color) {
-                continue;
-            }
-
-            std::vector<Move> pieceMoves;
-
-            switch (piece.type) {
+            switch (type) {
             case PieceType::Pawn:
                 pieceMoves = generatePawnMoves(from);
                 break;
@@ -1184,26 +1407,63 @@ std::vector<Move> Board::generateMoves(Color color) const {
                 break;
             }
 
-            moves.insert(moves.end(), pieceMoves.begin(), pieceMoves.end());
+            for (const Move& move : pieceMoves) {
+                if (tacticalOnly) {
+                    const bool capture = !isEmpty(move.to) ||
+                        (piece.type == PieceType::Pawn &&
+                         move.from.column != move.to.column &&
+                         enPassantTarget.has_value() &&
+                         move.to == *enPassantTarget);
+                    if (!capture && move.promotion == PieceType::None) continue;
+                }
+                moves.push_back(move);
+            }
         }
     }
-
     return moves;
 }
 
-std::vector<Move> Board::generateLegalMoves(Color color) const {
-    std::vector<Move> legalMoves;
+MoveList Board::generateLegalMoves(Color color) const {
+    Board simulatedBoard = *this;
+    simulatedBoard.sideToMove = color;
+    simulatedBoard.positionHash = simulatedBoard.calculatePositionKey();
+    return simulatedBoard.generateLegalMovesInPlace(color);
+}
 
-    for (const Move& move : generateMoves(color)) {
-        Board simulatedBoard = *this;
-        simulatedBoard.sideToMove = color;
-        simulatedBoard.makeMove(move);
-
-        if (!simulatedBoard.isInCheck(color)) {
-            legalMoves.push_back(move);
-        }
+MoveList Board::generateLegalMovesInPlace(Color color) {
+    if (color != sideToMove) {
+        throw std::invalid_argument(
+            "In-place legal move generation requires the side to move");
     }
 
+    MoveList legalMoves;
+    const MoveList pseudoLegalMoves = generateMoves(color);
+    for (const Move& move : pseudoLegalMoves) {
+        const UndoState undoState = makeMove(move);
+
+        if (!isInCheck(color)) {
+            legalMoves.push_back(move);
+        }
+
+        undoMove(undoState);
+    }
+
+    return legalMoves;
+}
+
+MoveList Board::generateLegalTacticalMovesInPlace(Color color) {
+    if (color != sideToMove) {
+        throw std::invalid_argument(
+            "In-place tactical generation requires the side to move");
+    }
+
+    MoveList legalMoves;
+    const MoveList pseudoLegalMoves = generateMoves(color, true);
+    for (const Move& move : pseudoLegalMoves) {
+        const UndoState undoState = makeMove(move);
+        if (!isInCheck(color)) legalMoves.push_back(move);
+        undoMove(undoState);
+    }
     return legalMoves;
 }
 
@@ -1224,7 +1484,7 @@ std::uint64_t Board::perft(int depth) {
         return 1;
     }
 
-    const std::vector<Move> moves = generateLegalMoves(sideToMove);
+    const MoveList moves = generateLegalMovesInPlace(sideToMove);
     std::uint64_t nodes = 0;
 
     for (const Move& move : moves) {

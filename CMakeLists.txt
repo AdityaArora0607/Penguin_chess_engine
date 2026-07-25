@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 
 project(chess_engine LANGUAGES CXX)
 
+find_package(Threads REQUIRED)
+
 if(APPLE)
     enable_language(OBJCXX)
 endif()
@@ -19,6 +21,7 @@ add_library(chess_core
 )
 
 target_include_directories(chess_core PUBLIC include)
+target_link_libraries(chess_core PRIVATE Threads::Threads)
 
 if(APPLE)
     add_executable(chess_engine MACOSX_BUNDLE

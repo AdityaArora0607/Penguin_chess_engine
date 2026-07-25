@@ -4,13 +4,32 @@
 #include "search.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
 namespace {
 
-constexpr int ENGINE_DEPTH = 4;
+constexpr int ENGINE_DEPTH = 10;
+constexpr CGFloat DASHBOARD_WIDTH = 340.0;
+
+using Clock = std::chrono::steady_clock;
+
+struct MoveStatistic {
+    int moveNumber;
+    Color color;
+    std::string notation;
+    double seconds;
+    std::uint64_t regularNodes;
+    std::uint64_t quiescenceNodes;
+    double nodesPerSecond;
+    bool engineMove;
+};
 
 Color opposite(Color color) {
     return color == Color::White ? Color::Black : Color::White;
@@ -47,6 +66,30 @@ NSString* colorName(Color color) {
     return color == Color::White ? @"White" : @"Black";
 }
 
+std::string addThousandsSeparators(std::uint64_t value) {
+    std::string digits = std::to_string(value);
+    for (std::ptrdiff_t position = static_cast<std::ptrdiff_t>(digits.size()) - 3;
+         position > 0;
+         position -= 3) {
+        digits.insert(static_cast<std::size_t>(position), ",");
+    }
+    return digits;
+}
+
+NSString* roundedNodeText(std::uint64_t nodes) {
+    constexpr std::uint64_t interval = 10'000;
+    const std::uint64_t rounded = ((nodes + interval / 2) / interval) * interval;
+    return [NSString stringWithUTF8String:addThousandsSeparators(rounded).c_str()];
+}
+
+NSString* integerText(std::uint64_t value) {
+    return [NSString stringWithUTF8String:addThousandsSeparators(value).c_str()];
+}
+
+NSString* secondsText(double seconds) {
+    return [NSString stringWithFormat:@"%.2f s", seconds];
+}
+
 } // namespace
 
 @interface ChessBoardView : NSView {
@@ -59,6 +102,15 @@ NSString* colorName(Color color) {
     bool _engineThinking;
     bool _gameOver;
     NSString* _status;
+    NSTimer* _stopwatchTimer;
+    Clock::time_point _engineThinkStartedAt;
+    Clock::time_point _turnStartedAt;
+    double _engineStopwatchSeconds;
+    std::uint64_t _lastRegularNodes;
+    std::uint64_t _lastQuiescenceNodes;
+    int _lastCompletedDepth;
+    double _lastNodesPerSecond;
+    std::vector<MoveStatistic> _moveStatistics;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame playerColor:(Color)playerColor;
@@ -77,6 +129,12 @@ NSString* colorName(Color color) {
         _engineThinking = false;
         _gameOver = false;
         _status = @"Game ready";
+        _engineStopwatchSeconds = 0.0;
+        _lastRegularNodes = 0;
+        _lastQuiescenceNodes = 0;
+        _lastCompletedDepth = 0;
+        _lastNodesPerSecond = 0.0;
+        _turnStartedAt = Clock::now();
         [self setWantsLayer:YES];
     }
     return self;
@@ -87,10 +145,23 @@ NSString* colorName(Color color) {
 }
 
 - (NSRect)boardRect {
-    const CGFloat availableWidth = self.bounds.size.width - 40.0;
+    const bool hasDashboard = self.bounds.size.width >= 900.0;
+    const CGFloat availableWidth = hasDashboard ?
+        self.bounds.size.width - DASHBOARD_WIDTH - 84.0 :
+        self.bounds.size.width - 40.0;
     const CGFloat availableHeight = self.bounds.size.height - 110.0;
     const CGFloat size = std::max<CGFloat>(80.0, std::min(availableWidth, availableHeight));
-    return NSMakeRect((self.bounds.size.width - size) / 2.0, 60.0, size, size);
+    const CGFloat x = hasDashboard ? 20.0 : (self.bounds.size.width - size) / 2.0;
+    return NSMakeRect(x, 60.0, size, size);
+}
+
+- (NSRect)dashboardRect {
+    const NSRect board = [self boardRect];
+    const CGFloat x = NSMaxX(board) + 24.0;
+    return NSMakeRect(x,
+                      board.origin.y,
+                      std::max<CGFloat>(0.0, self.bounds.size.width - x - 20.0),
+                      board.size.height);
 }
 
 - (NSPoint)originForSquare:(Square)square squareSize:(CGFloat)squareSize {
@@ -152,6 +223,168 @@ NSString* colorName(Color color) {
     [symbol drawAtPoint:textPoint withAttributes:attributes];
 }
 
+- (void)drawMetricWithTitle:(NSString*)title
+                      value:(NSString*)value
+                       rect:(NSRect)rect {
+    NSBezierPath* card = [NSBezierPath bezierPathWithRoundedRect:rect
+                                                        xRadius:8
+                                                        yRadius:8];
+    [[NSColor colorWithRed:0.16 green:0.18 blue:0.21 alpha:1.0] setFill];
+    [card fill];
+
+    NSDictionary* titleAttributes = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.62 alpha:1.0],
+    };
+    NSDictionary* valueAttributes = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:18
+                                                             weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.96 alpha:1.0],
+    };
+    [title drawAtPoint:NSMakePoint(rect.origin.x + 12, NSMaxY(rect) - 23)
+        withAttributes:titleAttributes];
+    [value drawAtPoint:NSMakePoint(rect.origin.x + 12, rect.origin.y + 10)
+        withAttributes:valueAttributes];
+}
+
+- (void)drawStatisticsDashboard {
+    const NSRect panel = [self dashboardRect];
+    if (panel.size.width < 260.0) return;
+
+    NSBezierPath* background = [NSBezierPath bezierPathWithRoundedRect:panel
+                                                               xRadius:12
+                                                               yRadius:12];
+    [[NSColor colorWithRed:0.12 green:0.13 blue:0.15 alpha:1.0] setFill];
+    [background fill];
+
+    NSDictionary* headingAttributes = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:20 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.96 alpha:1.0],
+    };
+    [@"Engine Statistics"
+        drawAtPoint:NSMakePoint(panel.origin.x + 16, NSMaxY(panel) - 36)
+      withAttributes:headingAttributes];
+
+    const CGFloat gap = 10.0;
+    const CGFloat cardWidth = (panel.size.width - 42.0) / 2.0;
+    const CGFloat cardHeight = 66.0;
+    const CGFloat firstRowY = NSMaxY(panel) - 118.0;
+    const NSRect stopwatchRect = NSMakeRect(panel.origin.x + 16,
+                                            firstRowY,
+                                            cardWidth,
+                                            cardHeight);
+    const NSRect npsRect = NSMakeRect(NSMaxX(stopwatchRect) + gap,
+                                      firstRowY,
+                                      cardWidth,
+                                      cardHeight);
+    const NSRect totalRect = NSMakeRect(panel.origin.x + 16,
+                                        firstRowY - cardHeight - gap,
+                                        cardWidth,
+                                        cardHeight);
+    const NSRect depthRect = NSMakeRect(NSMaxX(totalRect) + gap,
+                                        firstRowY - cardHeight - gap,
+                                        cardWidth,
+                                        cardHeight);
+    const NSRect regularRect = NSMakeRect(panel.origin.x + 16,
+                                          NSMinY(totalRect) - cardHeight - gap,
+                                          cardWidth,
+                                          cardHeight);
+    const NSRect quiescenceRect = NSMakeRect(NSMaxX(regularRect) + gap,
+                                             NSMinY(totalRect) - cardHeight - gap,
+                                             cardWidth,
+                                             cardHeight);
+
+    [self drawMetricWithTitle:@"ENGINE STOPWATCH"
+                        value:secondsText(_engineStopwatchSeconds)
+                         rect:stopwatchRect];
+    NSString* nps = _lastNodesPerSecond > 0.0 ?
+        integerText(static_cast<std::uint64_t>(std::llround(_lastNodesPerSecond))) : @"—";
+    [self drawMetricWithTitle:@"NODES / SECOND" value:nps rect:npsRect];
+    const std::uint64_t totalNodes = _lastRegularNodes + _lastQuiescenceNodes;
+    [self drawMetricWithTitle:@"TOTAL NODES"
+                        value:roundedNodeText(totalNodes)
+                         rect:totalRect];
+    NSString* depth = _lastCompletedDepth > 0 ?
+        [NSString stringWithFormat:@"%d", _lastCompletedDepth] : @"—";
+    [self drawMetricWithTitle:@"COMPLETED DEPTH" value:depth rect:depthRect];
+    [self drawMetricWithTitle:@"REGULAR NODES"
+                        value:roundedNodeText(_lastRegularNodes)
+                         rect:regularRect];
+    [self drawMetricWithTitle:@"QUIESCENCE NODES"
+                        value:roundedNodeText(_lastQuiescenceNodes)
+                         rect:quiescenceRect];
+
+    const CGFloat tableTop = NSMinY(regularRect) - 34.0;
+    NSDictionary* sectionAttributes = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.90 alpha:1.0],
+    };
+    [@"Move history"
+        drawAtPoint:NSMakePoint(panel.origin.x + 16, tableTop)
+      withAttributes:sectionAttributes];
+
+    const CGFloat left = panel.origin.x + 16;
+    const CGFloat tableWidth = panel.size.width - 32;
+    const CGFloat headerY = tableTop - 27.0;
+    NSRect headerRect = NSMakeRect(left, headerY, tableWidth, 25);
+    [[NSColor colorWithRed:0.19 green:0.21 blue:0.24 alpha:1.0] setFill];
+    NSRectFill(headerRect);
+
+    NSDictionary* headerAttributes = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.70 alpha:1.0],
+    };
+    [@"#" drawAtPoint:NSMakePoint(left + 7, headerY + 6)
+         withAttributes:headerAttributes];
+    [@"MOVE" drawAtPoint:NSMakePoint(left + 48, headerY + 6)
+            withAttributes:headerAttributes];
+    [@"TIME" drawAtPoint:NSMakePoint(left + 132, headerY + 6)
+            withAttributes:headerAttributes];
+    [@"NPS" drawAtPoint:NSMakePoint(left + 202, headerY + 6)
+           withAttributes:headerAttributes];
+
+    constexpr CGFloat rowHeight = 27.0;
+    const int maximumRows = std::max(
+        0, static_cast<int>((headerY - panel.origin.y - 12.0) / rowHeight));
+    const int firstRecord = std::max(
+        0, static_cast<int>(_moveStatistics.size()) - maximumRows);
+
+    NSDictionary* rowAttributes = @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11
+                                                       weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:0.88 alpha:1.0],
+    };
+
+    for (int index = firstRecord;
+         index < static_cast<int>(_moveStatistics.size()); ++index) {
+        const int visibleIndex = index - firstRecord;
+        const CGFloat rowY = headerY - (visibleIndex + 1) * rowHeight;
+        const MoveStatistic& record = _moveStatistics[index];
+
+        if (visibleIndex % 2 == 1) {
+            [[NSColor colorWithWhite:1.0 alpha:0.025] setFill];
+            NSRectFill(NSMakeRect(left, rowY, tableWidth, rowHeight));
+        }
+
+        NSString* number = [NSString stringWithFormat:@"%d%@",
+            record.moveNumber,
+            record.color == Color::White ? @"." : @"…"];
+        NSString* notation = [NSString stringWithUTF8String:record.notation.c_str()];
+        NSString* time = secondsText(record.seconds);
+        NSString* rowNps = record.engineMove ?
+            integerText(static_cast<std::uint64_t>(std::llround(record.nodesPerSecond))) : @"—";
+
+        [number drawAtPoint:NSMakePoint(left + 7, rowY + 7)
+             withAttributes:rowAttributes];
+        [notation drawAtPoint:NSMakePoint(left + 48, rowY + 7)
+               withAttributes:rowAttributes];
+        [time drawAtPoint:NSMakePoint(left + 132, rowY + 7)
+           withAttributes:rowAttributes];
+        [rowNps drawAtPoint:NSMakePoint(left + 202, rowY + 7)
+             withAttributes:rowAttributes];
+    }
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     [super drawRect:dirtyRect];
     [[NSColor colorWithRed:0.10 green:0.11 blue:0.13 alpha:1.0] setFill];
@@ -166,9 +399,9 @@ NSString* colorName(Color color) {
     const NSColor* selectedSquare =
         [NSColor colorWithRed:0.95 green:0.78 blue:0.20 alpha:0.75];
 
-    std::vector<Move> legalMoves;
+    MoveList legalMoves;
     if (_draggedFrom.has_value()) {
-        const std::vector<Move> allMoves =
+        const MoveList allMoves =
             _board.generateLegalMoves(_board.getSideToMove());
         std::copy_if(allMoves.begin(), allMoves.end(),
                      std::back_inserter(legalMoves),
@@ -237,6 +470,8 @@ NSString* colorName(Color color) {
                                     NSMaxY(board) + 20)
           withAttributes:statusAttributes];
 
+    [self drawStatisticsDashboard];
+
     if (_dragging && _draggedFrom.has_value()) {
         const Piece piece = _board.getPiece(*_draggedFrom);
         [self drawPiece:piece
@@ -275,13 +510,29 @@ NSString* colorName(Color color) {
     if (result != nil) {
         _gameOver = true;
         _engineThinking = false;
+        [_stopwatchTimer invalidate];
+        _stopwatchTimer = nil;
         _status = result;
         [self setNeedsDisplay:YES];
         [self showMessage:@"Game Over" information:result];
     }
 }
 
-- (PieceType)choosePromotionFromMoves:(const std::vector<Move>&)moves {
+- (void)updateEngineStopwatch:(NSTimer*)timer {
+    (void)timer;
+    if (!_engineThinking) return;
+    _engineStopwatchSeconds =
+        std::chrono::duration<double>(Clock::now() - _engineThinkStartedAt).count();
+    [self setNeedsDisplay:YES];
+}
+
+- (void)stopEngineStopwatchAt:(double)elapsedSeconds {
+    [_stopwatchTimer invalidate];
+    _stopwatchTimer = nil;
+    _engineStopwatchSeconds = elapsedSeconds;
+}
+
+- (PieceType)choosePromotionFromMoves:(const MoveList&)moves {
     if (moves.size() <= 1 || moves.front().promotion == PieceType::None) {
         return moves.front().promotion;
     }
@@ -307,16 +558,27 @@ NSString* colorName(Color color) {
 
     _engineThinking = true;
     _status = @"Engine is thinking…";
+    _engineThinkStartedAt = Clock::now();
+    _engineStopwatchSeconds = 0.0;
+    [_stopwatchTimer invalidate];
+    _stopwatchTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+                                                       target:self
+                                                     selector:@selector(updateEngineStopwatch:)
+                                                     userInfo:nil
+                                                      repeats:YES];
     [self setNeedsDisplay:YES];
 
     const Board snapshot = _board;
     const std::uint64_t expectedKey = snapshot.positionKey();
+    const Clock::time_point searchStartedAt = _engineThinkStartedAt;
     __weak ChessBoardView* weakSelf = self;
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         Board searchBoard = snapshot;
         const Search::SearchResult result =
             Search::iterativeDeepening(searchBoard, ENGINE_DEPTH);
+        const double elapsedSeconds = std::chrono::duration<double>(
+            Clock::now() - searchStartedAt).count();
 
         dispatch_async(dispatch_get_main_queue(), ^{
             ChessBoardView* strongSelf = weakSelf;
@@ -324,18 +586,43 @@ NSString* colorName(Color color) {
             if (strongSelf->_board.positionKey() != expectedKey ||
                 strongSelf->_board.getSideToMove() == strongSelf->_playerColor) {
                 strongSelf->_engineThinking = false;
+                [strongSelf stopEngineStopwatchAt:elapsedSeconds];
                 return;
             }
 
             strongSelf->_engineThinking = false;
+            [strongSelf stopEngineStopwatchAt:elapsedSeconds];
+            strongSelf->_lastRegularNodes = result.stats.nodes;
+            strongSelf->_lastQuiescenceNodes = result.stats.quiescenceNodes;
+            strongSelf->_lastCompletedDepth = result.completedDepth;
+            const std::uint64_t totalNodes =
+                result.stats.nodes + result.stats.quiescenceNodes;
+            strongSelf->_lastNodesPerSecond = elapsedSeconds > 0.0 ?
+                static_cast<double>(totalNodes) / elapsedSeconds : 0.0;
             if (!result.bestMove.has_value()) {
+                [strongSelf setNeedsDisplay:YES];
                 [strongSelf finishGameIfNecessary];
                 return;
             }
 
-            NSString* notation = [NSString stringWithUTF8String:
-                strongSelf->_board.moveToChessNotation(*result.bestMove).c_str()];
+            const Color movingColor = strongSelf->_board.getSideToMove();
+            const int moveNumber =
+                static_cast<int>(strongSelf->_board.getFullmoveNumber());
+            const std::string notationText =
+                strongSelf->_board.moveToChessNotation(*result.bestMove);
+            NSString* notation = [NSString stringWithUTF8String:notationText.c_str()];
+            strongSelf->_moveStatistics.push_back({
+                moveNumber,
+                movingColor,
+                notationText,
+                elapsedSeconds,
+                result.stats.nodes,
+                result.stats.quiescenceNodes,
+                strongSelf->_lastNodesPerSecond,
+                true,
+            });
             strongSelf->_board.makeMove(*result.bestMove);
+            strongSelf->_turnStartedAt = Clock::now();
             strongSelf->_status = [NSString stringWithFormat:@"Engine played %@ — your turn",
                                    notation];
             [strongSelf setNeedsDisplay:YES];
@@ -346,6 +633,7 @@ NSString* colorName(Color color) {
 
 - (void)startGameAsColor:(Color)playerColor {
     _playerColor = playerColor;
+    _turnStartedAt = Clock::now();
     _status = _playerColor == Color::White ?
         @"You are White — your turn" : @"You are Black — engine is thinking…";
     [self setNeedsDisplay:YES];
@@ -355,6 +643,8 @@ NSString* colorName(Color color) {
 - (void)resignGame {
     if (_gameOver) return;
     _gameOver = true;
+    [_stopwatchTimer invalidate];
+    _stopwatchTimer = nil;
     _status = [NSString stringWithFormat:@"%@ wins — you resigned",
                colorName(opposite(_playerColor))];
     [self setNeedsDisplay:YES];
@@ -397,9 +687,9 @@ NSString* colorName(Color color) {
         return;
     }
 
-    const std::vector<Move> legalMoves =
+    const MoveList legalMoves =
         _board.generateLegalMoves(_board.getSideToMove());
-    std::vector<Move> candidates;
+    MoveList candidates;
     std::copy_if(legalMoves.begin(), legalMoves.end(),
                  std::back_inserter(candidates),
                  [&](const Move& move) {
@@ -418,6 +708,21 @@ NSString* colorName(Color color) {
         [&](const Move& move) { return move.promotion == promotion; });
     if (chosen == candidates.end()) return;
 
+    const Color movingColor = _board.getSideToMove();
+    const int moveNumber = static_cast<int>(_board.getFullmoveNumber());
+    const std::string notationText = _board.moveToChessNotation(*chosen);
+    const double elapsedSeconds = std::chrono::duration<double>(
+        Clock::now() - _turnStartedAt).count();
+    _moveStatistics.push_back({
+        moveNumber,
+        movingColor,
+        notationText,
+        elapsedSeconds,
+        0,
+        0,
+        0.0,
+        false,
+    });
     _board.makeMove(*chosen);
     _status = @"Engine is thinking…";
     [self setNeedsDisplay:YES];
@@ -438,7 +743,7 @@ NSString* colorName(Color color) {
     (void)notification;
     if (self.window != nil) return;
 
-    const NSRect frame = NSMakeRect(0, 0, 720, 790);
+    const NSRect frame = NSMakeRect(0, 0, 1120, 790);
     self.window = [[NSWindow alloc]
         initWithContentRect:frame
                   styleMask:(NSWindowStyleMaskTitled |
@@ -448,7 +753,7 @@ NSString* colorName(Color color) {
                     backing:NSBackingStoreBuffered
                       defer:NO];
     self.window.title = @"Chess Engine";
-    self.window.minSize = NSMakeSize(520, 590);
+    self.window.minSize = NSMakeSize(940, 650);
     self.window.collectionBehavior = NSWindowCollectionBehaviorMoveToActiveSpace;
     [self.window center];
 

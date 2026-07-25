@@ -66,7 +66,7 @@ std::optional<Move> MoveInput::parseLegal(const Board& board,
     const std::optional<Move> move = parse(input);
     if (!move.has_value()) return std::nullopt;
 
-    const std::vector<Move> legalMoves =
+    const MoveList legalMoves =
         board.generateLegalMoves(board.getSideToMove());
     const auto matchingMove = std::find(legalMoves.begin(), legalMoves.end(), *move);
 

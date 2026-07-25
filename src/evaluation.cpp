@@ -34,10 +34,6 @@ constexpr Color opposite(Color color) {
     return color == Color::White ? Color::Black : Color::White;
 }
 
-constexpr int sign(Color color) {
-    return color == Color::White ? 1 : -1;
-}
-
 constexpr int relativeRank(Color color, int row) {
     return color == Color::White ? 7 - row : row;
 }
@@ -72,40 +68,7 @@ constexpr int endValue(PieceType type) {
     return 0;
 }
 
-constexpr int phaseValue(PieceType type) {
-    switch (type) {
-    case PieceType::Knight:
-    case PieceType::Bishop: return 1;
-    case PieceType::Rook: return 2;
-    case PieceType::Queen: return 4;
-    default: return 0;
-    }
-}
-
-Score pieceSquare(PieceType type, Color color, Square square) {
-    const int rank = relativeRank(color, square.row);
-    const int centrality = 14 - centerDistance(square);
-
-    switch (type) {
-    case PieceType::Pawn:
-        return {rank * 5 + centrality, rank * rank * 2 + centrality / 2};
-    case PieceType::Knight:
-        return {centrality * 4 - (rank == 0 ? 20 : 0), centrality * 3};
-    case PieceType::Bishop:
-        return {centrality * 2 + rank * 2, centrality * 2};
-    case PieceType::Rook:
-        return {(rank == 6 ? 20 : 0) + rank, (rank == 6 ? 30 : 0) + rank * 2};
-    case PieceType::Queen:
-        return {centrality - (rank > 2 ? 5 : 0), centrality * 2};
-    case PieceType::King:
-        return {-centrality * 3, centrality * 5};
-    case PieceType::None:
-        return {};
-    }
-    return {};
-}
-
-std::vector<Move> movesForPiece(const Board& board, Square square, PieceType type) {
+MoveList movesForPiece(const Board& board, Square square, PieceType type) {
     switch (type) {
     case PieceType::Pawn: return board.generatePawnMoves(square);
     case PieceType::Knight: return board.generateKnightMoves(square);
@@ -277,8 +240,6 @@ Score evaluatePieces(const Board& board,
             const Piece& piece = board.getPiece(square);
             if (piece.type == PieceType::None || piece.color != color) continue;
 
-            score += pieceSquare(piece.type, color, square);
-
             const int weight = mobilityWeight(piece.type);
             if (weight > 0) {
                 const int mobility = static_cast<int>(movesForPiece(board, square, piece.type).size());
@@ -361,6 +322,16 @@ SideData collectSide(const Board& board, Color color) {
     return data;
 }
 
+struct PawnCacheEntry {
+    std::uint64_t key = 0;
+    Score white;
+    Score black;
+    bool valid = false;
+};
+
+constexpr std::size_t PAWN_CACHE_SIZE = 1U << 15;
+thread_local std::array<PawnCacheEntry, PAWN_CACHE_SIZE> pawnCache{};
+
 } // namespace
 
 int Evaluation::evaluate(const Board& board) {
@@ -369,22 +340,24 @@ int Evaluation::evaluate(const Board& board) {
 
     if (board.isInsufficientMaterial()) return 0;
 
-    Score total;
-    int phase = 0;
+    Score total{
+        board.incrementalMiddleEvaluation(),
+        board.incrementalEndEvaluation()
+    };
+    int phase = board.gamePhase();
 
-    for (int row = 0; row < 8; ++row) {
-        for (int column = 0; column < 8; ++column) {
-            const Piece& piece = board.getPiece({row, column});
-            if (piece.type == PieceType::None) continue;
-            const int pieceSign = sign(piece.color);
-            total.middle += pieceSign * middleValue(piece.type);
-            total.end += pieceSign * endValue(piece.type);
-            phase += phaseValue(piece.type);
-        }
+    const std::uint64_t pawnKey = board.pawnStructureKey();
+    PawnCacheEntry& pawnEntry = pawnCache[pawnKey % PAWN_CACHE_SIZE];
+    if (!pawnEntry.valid || pawnEntry.key != pawnKey) {
+        pawnEntry.key = pawnKey;
+        pawnEntry.white =
+            evaluatePawns(board, Color::White, white, black);
+        pawnEntry.black =
+            evaluatePawns(board, Color::Black, black, white);
+        pawnEntry.valid = true;
     }
-
-    const Score whitePawns = evaluatePawns(board, Color::White, white, black);
-    const Score blackPawns = evaluatePawns(board, Color::Black, black, white);
+    const Score whitePawns = pawnEntry.white;
+    const Score blackPawns = pawnEntry.black;
     const Score whitePieces = evaluatePieces(board, Color::White, white, black);
     const Score blackPieces = evaluatePieces(board, Color::Black, black, white);
     const Score whiteKing = evaluateKingSafety(board, Color::White, white, black);

@@ -14,6 +14,10 @@ struct SearchStats {
     std::uint64_t transpositionTableHits = 0;
     std::uint64_t betaCutoffs = 0;
     std::uint64_t checkExtensions = 0;
+    std::uint64_t principalVariationResearches = 0;
+    std::uint64_t nullMoveCutoffs = 0;
+    std::uint64_t lateMoveReductions = 0;
+    std::uint64_t deltaPrunes = 0;
 };
 
 struct SearchResult {

@@ -6,6 +6,7 @@
 
 # C/C++ build artifacts
 build/
+build-release/
 *.o
 *.out
 *.exe
