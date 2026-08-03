@@ -27,6 +27,39 @@ constexpr int DELTA_MARGIN = 150;
 constexpr std::size_t TABLE_BUCKET_COUNT = 1U << 16;
 constexpr std::size_t TABLE_CLUSTER_SIZE = 4;
 
+struct SearchControl {
+    std::chrono::steady_clock::time_point deadline{};
+    bool hasDeadline = false;
+    const std::atomic_bool* externalStop = nullptr;
+    int threadCount = 0;
+    std::atomic_bool aborted{false};
+};
+
+thread_local SearchControl* activeSearchControl = nullptr;
+
+bool searchWasStopped() {
+    return activeSearchControl != nullptr &&
+           activeSearchControl->aborted.load(std::memory_order_relaxed);
+}
+
+bool shouldStopSearch(const Search::SearchStats& stats, bool force = false) {
+    if (activeSearchControl == nullptr) return false;
+    if (!force && ((stats.nodes + stats.quiescenceNodes) & 1023U) != 0) {
+        return searchWasStopped();
+    }
+
+    const bool externallyStopped =
+        activeSearchControl->externalStop != nullptr &&
+        activeSearchControl->externalStop->load(std::memory_order_relaxed);
+    const bool outOfTime =
+        activeSearchControl->hasDeadline &&
+        std::chrono::steady_clock::now() >= activeSearchControl->deadline;
+    if (externallyStopped || outOfTime) {
+        activeSearchControl->aborted.store(true, std::memory_order_relaxed);
+    }
+    return searchWasStopped();
+}
+
 enum class Bound { Exact, Lower, Upper };
 
 struct TranspositionEntry {
@@ -416,6 +449,7 @@ int quiescence(Board& board,
                int quiescencePly,
                Search::SearchStats& stats) {
     ++stats.quiescenceNodes;
+    if (shouldStopSearch(stats)) return 0;
     const Color currentColor = board.getSideToMove();
     const bool inCheck = board.isInCheck(currentColor);
     MoveList moves = inCheck ?
@@ -456,6 +490,7 @@ int quiescence(Board& board,
         const int score = -quiescence(
             board, -beta, -alpha, ply + 1, quiescencePly + 1, stats);
         board.undoMove(undoState);
+        if (searchWasStopped()) return 0;
         if (score >= beta) {
             ++stats.betaCutoffs;
             return score;
@@ -475,6 +510,7 @@ int negamaxImpl(Board& board,
                 bool nullMoveSubtree,
                 Search::SearchStats& stats) {
     ++stats.nodes;
+    if (shouldStopSearch(stats)) return 0;
     const Color currentColor = board.getSideToMove();
     if (isDraw(board, nullMoveSubtree)) return 0;
 
@@ -519,6 +555,7 @@ int negamaxImpl(Board& board,
             true,
             stats);
         board.undoNullMove(undoState);
+        if (searchWasStopped()) return 0;
         if (value >= beta) {
             ++stats.nullMoveCutoffs;
             ++stats.betaCutoffs;
@@ -572,6 +609,7 @@ int negamaxImpl(Board& board,
             }
         }
         board.undoMove(undoState);
+        if (searchWasStopped()) return 0;
 
         if (value > bestValue) {
             bestValue = value;
@@ -654,31 +692,38 @@ Search::SearchResult searchRoot(Board& board,
         board, rootDepth - 1, -beta, -alpha, 1,
         checkExtensionsRemaining, true, false, stats);
     board.undoMove(firstUndo);
+    if (searchWasStopped()) return result;
     bestValue = firstValue;
     result.bestMove = firstMove;
     alpha = std::max(alpha, firstValue);
 
     const bool parallel =
         useParallelSearch && rootDepth >= 6 && moves.size() >= 4 &&
-        alpha < beta;
+        alpha < beta &&
+        (activeSearchControl == nullptr ||
+         activeSearchControl->threadCount != 1);
 
     if (parallel) {
+        SearchControl* const searchControl = activeSearchControl;
         std::atomic<std::size_t> nextMove{1};
         std::atomic<int> sharedAlpha{alpha};
         std::atomic<int> sharedBest{bestValue};
         std::atomic<bool> cutoff{false};
         std::mutex resultMutex;
-        const unsigned availableThreads =
+        const unsigned availableThreads = activeSearchControl != nullptr &&
+                activeSearchControl->threadCount > 0 ?
+            static_cast<unsigned>(activeSearchControl->threadCount) :
             std::max(1U, std::thread::hardware_concurrency());
         const std::size_t workerCount = std::min<std::size_t>(
             {moves.size() - 1,
              static_cast<std::size_t>(std::max(1U, availableThreads - 1)),
-             8U});
+             64U});
         std::vector<std::thread> workers;
         workers.reserve(workerCount);
 
         for (std::size_t worker = 0; worker < workerCount; ++worker) {
             workers.emplace_back([&] {
+                activeSearchControl = searchControl;
                 resetOrderingHeuristics();
                 Search::SearchStats localStats;
 
@@ -697,12 +742,22 @@ Search::SearchResult searchRoot(Board& board,
                         -localAlpha - 1, -localAlpha, 1,
                         checkExtensionsRemaining, true, false, localStats);
 
+                    if (searchWasStopped()) {
+                        localBoard.undoMove(undoState);
+                        break;
+                    }
+
                     if (value > localAlpha && value < beta) {
                         value = -negamaxImpl(
                             localBoard, rootDepth - 1,
                             -beta, -localAlpha, 1,
                             checkExtensionsRemaining, true, false, localStats);
                         ++localStats.principalVariationResearches;
+                    }
+
+                    if (searchWasStopped()) {
+                        localBoard.undoMove(undoState);
+                        break;
                     }
 
                     std::vector<Move> candidateVariation;
@@ -764,6 +819,10 @@ Search::SearchResult searchRoot(Board& board,
         int value = -negamaxImpl(
             board, rootDepth - 1, -alpha - 1, -alpha, 1,
             checkExtensionsRemaining, true, false, stats);
+        if (searchWasStopped()) {
+            board.undoMove(undoState);
+            break;
+        }
         if (value > alpha && value < beta) {
             value = -negamaxImpl(
                 board, rootDepth - 1, -beta, -alpha, 1,
@@ -771,6 +830,7 @@ Search::SearchResult searchRoot(Board& board,
             ++stats.principalVariationResearches;
         }
         board.undoMove(undoState);
+        if (searchWasStopped()) break;
 
         if (value > bestValue) {
             bestValue = value;
@@ -780,6 +840,8 @@ Search::SearchResult searchRoot(Board& board,
         if (alpha >= beta) break;
         }
     }
+
+    if (searchWasStopped()) return result;
 
     result.score = bestValue;
     Bound bound = Bound::Exact;
@@ -814,9 +876,33 @@ std::optional<Move> Search::findBestMove(Board& board, int depth) {
 }
 
 Search::SearchResult Search::iterativeDeepening(Board& board, int maximumDepth) {
-    if (maximumDepth <= 0) {
+    SearchLimits limits;
+    limits.maximumDepth = maximumDepth;
+    return iterativeDeepening(board, limits);
+}
+
+Search::SearchResult Search::iterativeDeepening(
+    Board& board, const SearchLimits& limits) {
+    if (limits.maximumDepth <= 0) {
         throw std::invalid_argument("Maximum search depth must be positive");
     }
+
+    SearchControl control;
+    control.externalStop = limits.stopRequested;
+    control.threadCount = limits.threadCount;
+    if (limits.moveTime.count() > 0) {
+        control.hasDeadline = true;
+        control.deadline =
+            std::chrono::steady_clock::now() + limits.moveTime;
+    }
+
+    SearchControl* previousControl = activeSearchControl;
+    activeSearchControl = &control;
+    struct ControlRestorer {
+        SearchControl*& slot;
+        SearchControl* previous;
+        ~ControlRestorer() { slot = previous; }
+    } restorer{activeSearchControl, previousControl};
 
     clearTranspositionTable();
     resetOrderingHeuristics();
@@ -824,7 +910,8 @@ Search::SearchResult Search::iterativeDeepening(Board& board, int maximumDepth) 
     SearchStats cumulativeStats;
     int previousScore = 0;
 
-    for (int depth = 1; depth <= maximumDepth; ++depth) {
+    for (int depth = 1; depth <= limits.maximumDepth; ++depth) {
+        if (shouldStopSearch(cumulativeStats, true)) break;
         int window = ASPIRATION_WINDOW;
         int alpha = depth == 1 ? -SEARCH_INFINITY : previousScore - window;
         int beta = depth == 1 ? SEARCH_INFINITY : previousScore + window;
@@ -833,8 +920,10 @@ Search::SearchResult Search::iterativeDeepening(Board& board, int maximumDepth) 
         while (true) {
             iteration = searchRoot(
                 board, depth, alpha, beta,
-                depth == maximumDepth && maximumDepth >= 6,
+                (limits.moveTime.count() > 0 ? depth >= 6 :
+                 depth == limits.maximumDepth) && depth >= 6,
                 cumulativeStats);
+            if (searchWasStopped()) break;
             if (iteration.score <= alpha && alpha > -SEARCH_INFINITY) {
                 window *= 2;
                 alpha = std::max(-SEARCH_INFINITY, previousScore - window);
@@ -848,11 +937,19 @@ Search::SearchResult Search::iterativeDeepening(Board& board, int maximumDepth) 
             break;
         }
 
+        if (searchWasStopped()) break;
+
         result.bestMove = iteration.bestMove;
         result.score = iteration.score;
         result.completedDepth = depth;
         result.principalVariation = std::move(iteration.principalVariation);
         previousScore = result.score;
+    }
+
+    if (!result.bestMove.has_value()) {
+        const MoveList legalMoves =
+            board.generateLegalMovesInPlace(board.getSideToMove());
+        if (!legalMoves.empty()) result.bestMove = legalMoves.front();
     }
     result.stats = cumulativeStats;
     return result;

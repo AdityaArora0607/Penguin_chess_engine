@@ -2,6 +2,8 @@
 
 #include "board.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <vector>
@@ -28,9 +30,17 @@ struct SearchResult {
     SearchStats stats;
 };
 
+struct SearchLimits {
+    int maximumDepth = 64;
+    int threadCount = 0;
+    std::chrono::milliseconds moveTime{0};
+    const std::atomic_bool* stopRequested = nullptr;
+};
+
 int negamax(Board& board, int depth, int alpha, int beta);
 std::optional<Move> findBestMove(Board& board, int depth);
 SearchResult iterativeDeepening(Board& board, int maximumDepth);
+SearchResult iterativeDeepening(Board& board, const SearchLimits& limits);
 void clearTranspositionTable();
 
 } // namespace Search

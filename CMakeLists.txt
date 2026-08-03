@@ -23,6 +23,9 @@ add_library(chess_core
 target_include_directories(chess_core PUBLIC include)
 target_link_libraries(chess_core PRIVATE Threads::Threads)
 
+add_executable(penguin_uci src/uci_main.cpp)
+target_link_libraries(penguin_uci PRIVATE chess_core Threads::Threads)
+
 if(APPLE)
     add_executable(chess_engine MACOSX_BUNDLE
         src/main.cpp
